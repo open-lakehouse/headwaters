@@ -13,6 +13,7 @@
 
 use std::net::SocketAddr;
 
+use headwaters::auth::CallerAuth;
 use headwaters::http::{self, AppState};
 use headwaters::ingest::convert_event;
 use headwaters::projection::project_all;
@@ -79,6 +80,7 @@ async fn serve(pool: PgPool) -> String {
             writer: writer.handle(),
             store: LineageStore::new(pool),
             projection_trigger: None,
+            auth: CallerAuth::anonymous(),
         },
         "",
         true,

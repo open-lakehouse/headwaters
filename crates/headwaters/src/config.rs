@@ -35,6 +35,33 @@ pub enum ConfigError {
          connection pool at startup"
     )]
     NonPositive { field: &'static str, value: u64 },
+
+    #[error(
+        "auth.mode = \"olai-auth\" needs `auth.olai.{0}`{hint}",
+        hint = auth_hint(.0)
+    )]
+    MissingAuthSetting(&'static str),
+
+    #[error("invalid auth.olai.{field}: {reason}")]
+    InvalidAuthSetting { field: &'static str, reason: String },
+
+    #[error(
+        "auth.mode = \"olai-auth\" needs a headwaters built with the `olai-auth` cargo feature"
+    )]
+    AuthNotCompiled,
+}
+
+/// Where a missing [`OlaiAuthConfig`] setting can also come from.
+fn auth_hint(field: &str) -> &'static str {
+    match field {
+        "issuer" => " (or the NEON_AUTH_BASE_URL env var)",
+        "jwks_url" => " (or the NEON_AUTH_JWKS_URL env var)",
+        "audiences" => {
+            " (at least one, e.g. HEADWATERS__AUTH__OLAI__AUDIENCES=https://lineage.example.com)"
+        }
+        "database_url" => " (or `postgres.url` / DATABASE_URL)",
+        _ => "",
+    }
 }
 
 fn default_pool_size() -> u32 {
@@ -185,6 +212,168 @@ impl Default for UiConfig {
     }
 }
 
+/// How callers of the ingest and read APIs are authenticated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthMode {
+    /// No authentication: every caller is accepted. The default, for
+    /// standalone deployments behind their own gateway.
+    #[default]
+    Anonymous,
+    /// Callers present `Authorization: Bearer` with a JWT from the configured
+    /// issuer (Neon Auth) or an `olai-auth` `olk_` API key; see
+    /// [`OlaiAuthConfig`]. Needs the `olai-auth` cargo feature.
+    OlaiAuth,
+}
+
+/// Caller authentication for the ingest (`/api/v1/lineage`, `/batch`) and read
+/// (REST + ConnectRPC) APIs. `/health`, `/version`, the projection trigger
+/// (which has its own secret) and the bundled UI's static files stay public.
+///
+/// ```toml
+/// [auth]
+/// mode = "olai-auth"
+/// [auth.olai]
+/// audiences = ["https://lineage.example.com"]
+/// ```
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AuthConfig {
+    /// `anonymous` (default) or `olai-auth`.
+    pub mode: AuthMode,
+    /// The `olai-auth` settings; read only in that mode.
+    pub olai: OlaiAuthConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_authz_schema() -> String {
+    "authz".into()
+}
+
+fn default_users_schema() -> String {
+    "neon_auth".into()
+}
+
+/// The settings of [`AuthMode::OlaiAuth`], after mangrove's server.
+///
+/// A JWT must be EdDSA-signed by a key of [`jwks_url`](Self::jwks_url), carry
+/// exactly [`issuer`](Self::issuer) as `iss` and one of
+/// [`audiences`](Self::audiences) in `aud`, and be unexpired; its user must exist
+/// in `neon_auth."user"` and not be banned. An `olk_` API key must be live in
+/// `authz.api_keys`. On Neon the issuer and the JWKS URL come from the
+/// `NEON_AUTH_BASE_URL` and `NEON_AUTH_JWKS_URL` env vars, so only the audience
+/// needs configuring.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct OlaiAuthConfig {
+    /// The exact `iss` of accepted tokens, e.g. the Neon Auth URL
+    /// (`…/neondb/auth`). Falls back to `NEON_AUTH_BASE_URL`.
+    pub issuer: Option<String>,
+    /// Where the issuer publishes its signing keys. Falls back to
+    /// `NEON_AUTH_JWKS_URL`.
+    pub jwks_url: Option<String>,
+    /// Accepted `aud` values; at least one is required. From the environment as
+    /// a comma-separated list (`HEADWATERS__AUTH__OLAI__AUDIENCES=a,b`).
+    pub audiences: Vec<String>,
+    /// Also accept Neon Auth session tokens, whose `iss` and `aud` are both the
+    /// origin of [`issuer`](Self::issuer). Off by default: OAuth access tokens
+    /// minted for one of [`audiences`](Self::audiences) are the narrower grant.
+    pub accept_session_tokens: bool,
+    /// Accept `olk_` API keys of service accounts (default `true`).
+    #[serde(default = "default_true")]
+    pub api_keys: bool,
+    /// Schema of the `api_keys` and `service_accounts` tables (default `authz`).
+    #[serde(default = "default_authz_schema")]
+    pub authz_schema: String,
+    /// Schema of Neon Auth's `user` table (default `neon_auth`).
+    #[serde(default = "default_users_schema")]
+    pub users_schema: String,
+    /// The database holding those tables. Defaults to the lineage database
+    /// (`postgres.url` / `DATABASE_URL`).
+    pub database_url: Option<String>,
+    /// This server's OAuth resource identifier. When set,
+    /// `/.well-known/oauth-protected-resource` (RFC 9728) is served, unauthenticated.
+    pub resource: Option<String>,
+    /// The metadata document's URL, sent as `resource_metadata` in the
+    /// `WWW-Authenticate` challenge of a rejected request.
+    pub resource_metadata_url: Option<String>,
+}
+
+impl Default for OlaiAuthConfig {
+    fn default() -> Self {
+        Self {
+            issuer: None,
+            jwks_url: None,
+            audiences: Vec::new(),
+            accept_session_tokens: false,
+            api_keys: default_true(),
+            authz_schema: default_authz_schema(),
+            users_schema: default_users_schema(),
+            database_url: None,
+            resource: None,
+            resource_metadata_url: None,
+        }
+    }
+}
+
+/// [`OlaiAuthConfig`] with every required setting present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOlaiAuth {
+    pub issuer: String,
+    pub jwks_url: String,
+    pub audiences: Vec<String>,
+    pub accept_session_tokens: bool,
+    pub api_keys: bool,
+    pub authz_schema: String,
+    pub users_schema: String,
+    pub database_url: String,
+    pub resource: Option<String>,
+    pub resource_metadata_url: Option<String>,
+}
+
+/// Environment variables Neon sets on a branch with Neon Auth enabled.
+pub const NEON_AUTH_BASE_URL_ENV: &str = "NEON_AUTH_BASE_URL";
+pub const NEON_AUTH_JWKS_URL_ENV: &str = "NEON_AUTH_JWKS_URL";
+
+impl OlaiAuthConfig {
+    /// The settings with defaults applied: the database URL falls back to the
+    /// lineage database's. Errors name the first missing setting.
+    pub fn resolve(&self, postgres: &PostgresConfig) -> Result<ResolvedOlaiAuth, ConfigError> {
+        let present = |v: &Option<String>| v.as_deref().filter(|v| !v.is_empty()).map(String::from);
+        let issuer = present(&self.issuer).ok_or(ConfigError::MissingAuthSetting("issuer"))?;
+        let jwks_url =
+            present(&self.jwks_url).ok_or(ConfigError::MissingAuthSetting("jwks_url"))?;
+        let audiences: Vec<String> = self
+            .audiences
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty())
+            .map(String::from)
+            .collect();
+        if audiences.is_empty() {
+            return Err(ConfigError::MissingAuthSetting("audiences"));
+        }
+        let database_url = present(&self.database_url)
+            .or_else(|| postgres.resolve_url().ok().map(String::from))
+            .ok_or(ConfigError::MissingAuthSetting("database_url"))?;
+        Ok(ResolvedOlaiAuth {
+            issuer,
+            jwks_url,
+            audiences,
+            accept_session_tokens: self.accept_session_tokens,
+            api_keys: self.api_keys,
+            authz_schema: self.authz_schema.clone(),
+            users_schema: self.users_schema.clone(),
+            database_url,
+            resource: present(&self.resource),
+            resource_metadata_url: present(&self.resource_metadata_url),
+        })
+    }
+}
+
 /// Top-level service configuration: defaults, overlaid by an optional config
 /// file, overlaid by `HEADWATERS__*` environment variables.
 #[derive(Debug, Clone, Deserialize)]
@@ -201,6 +390,8 @@ pub struct Config {
     pub writer: WriterConfig,
     /// Web UI serving settings (e.g. a static URL prefix).
     pub ui: UiConfig,
+    /// Caller authentication for the ingest and read APIs. Off by default.
+    pub auth: AuthConfig,
 }
 
 impl Default for Config {
@@ -211,6 +402,7 @@ impl Default for Config {
             postgres: PostgresConfig::default(),
             writer: WriterConfig::default(),
             ui: UiConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 }
@@ -245,25 +437,27 @@ impl Config {
             // Explicitly requested -> the file must exist and parse.
             builder = builder.add_source(File::from(path).required(true));
         }
-        builder = builder.add_source(
-            Environment::with_prefix(ENV_PREFIX)
-                .separator(ENV_SEPARATOR)
-                .try_parsing(true),
-        );
+        builder = builder.add_source(env_source());
 
         let mut cfg: Config = builder.build()?.try_deserialize()?;
-
-        // `DATABASE_URL` is the conventional place for the DSN; let it win over
-        // an absent config value but defer to an explicit `postgres.url`.
-        if cfg.postgres.url.is_none()
-            && let Ok(url) = env::var("DATABASE_URL")
-        {
-            cfg.postgres.url = Some(url);
-        }
-
+        cfg.overlay_env(|name| env::var(name).ok());
         cfg.normalize();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Fill settings left unset from their conventional env vars, deferring to
+    /// explicit config: the DSN from `DATABASE_URL`, and the olai-auth issuer
+    /// and JWKS URL from the `NEON_AUTH_*` vars Neon sets.
+    fn overlay_env(&mut self, var: impl Fn(&str) -> Option<String>) {
+        let fill = |slot: &mut Option<String>, name: &str| {
+            if slot.is_none() {
+                *slot = var(name);
+            }
+        };
+        fill(&mut self.postgres.url, "DATABASE_URL");
+        fill(&mut self.auth.olai.issuer, NEON_AUTH_BASE_URL_ENV);
+        fill(&mut self.auth.olai.jwks_url, NEON_AUTH_JWKS_URL_ENV);
     }
 
     /// Canonicalize values that accept loose input. Currently just the UI base
@@ -347,8 +541,24 @@ impl Config {
         {
             return Err(ConfigError::InvalidBasePath(bp.clone()));
         }
+        if self.auth.mode == AuthMode::OlaiAuth {
+            if !cfg!(feature = "olai-auth") {
+                return Err(ConfigError::AuthNotCompiled);
+            }
+            self.auth.olai.resolve(&self.postgres)?;
+        }
         Ok(())
     }
+}
+
+/// The `HEADWATERS__*` environment layer. `auth.olai.audiences` is the one list
+/// setting, read comma-separated.
+fn env_source() -> Environment {
+    Environment::with_prefix(ENV_PREFIX)
+        .separator(ENV_SEPARATOR)
+        .try_parsing(true)
+        .list_separator(",")
+        .with_list_parse_key("auth.olai.audiences")
 }
 
 /// Canonicalize a UI base path: empty stays empty; otherwise exactly one leading
@@ -690,5 +900,150 @@ mod tests {
                 "should reject {bp:?}"
             );
         }
+    }
+
+    fn olai_auth_toml() -> &'static str {
+        r#"
+        [postgres]
+        url = "postgres://db/lineage"
+        [auth]
+        mode = "olai-auth"
+        [auth.olai]
+        issuer = "https://auth.example.com/neondb/auth"
+        jwks_url = "https://auth.example.com/neondb/auth/.well-known/jwks.json"
+        audiences = ["https://headwaters.example.com"]
+        "#
+    }
+
+    #[test]
+    fn test_auth_is_off_by_default() {
+        assert_eq!(Config::default().auth.mode, AuthMode::Anonymous);
+        assert_eq!(from_toml("").unwrap().auth.mode, AuthMode::Anonymous);
+    }
+
+    #[test]
+    fn test_olai_auth_parses_from_file() {
+        let cfg = from_toml(olai_auth_toml()).unwrap();
+        assert_eq!(cfg.auth.mode, AuthMode::OlaiAuth);
+        let resolved = cfg.auth.olai.resolve(&cfg.postgres).unwrap();
+        assert_eq!(resolved.issuer, "https://auth.example.com/neondb/auth");
+        assert_eq!(resolved.audiences, ["https://headwaters.example.com"]);
+        // Defaults: API keys on, session tokens off, the standard schemas, and
+        // the lineage database as the identity database.
+        assert!(resolved.api_keys);
+        assert!(!resolved.accept_session_tokens);
+        assert_eq!(resolved.authz_schema, "authz");
+        assert_eq!(resolved.users_schema, "neon_auth");
+        assert_eq!(resolved.database_url, "postgres://db/lineage");
+        assert_eq!(resolved.resource, None);
+        assert!(from_toml("[auth]\nmode = \"oauth\"").is_err());
+    }
+
+    #[cfg(feature = "olai-auth")]
+    #[test]
+    fn test_validate_accepts_complete_olai_auth() {
+        from_toml(olai_auth_toml()).unwrap().validate().unwrap();
+    }
+
+    #[cfg(not(feature = "olai-auth"))]
+    #[test]
+    fn test_validate_rejects_olai_auth_without_the_feature() {
+        let cfg = from_toml(olai_auth_toml()).unwrap();
+        assert!(matches!(cfg.validate(), Err(ConfigError::AuthNotCompiled)));
+    }
+
+    #[test]
+    fn test_olai_auth_requires_its_settings() {
+        let base = || from_toml(olai_auth_toml()).unwrap();
+        let missing = |cfg: Config| match cfg.auth.olai.resolve(&cfg.postgres) {
+            Err(ConfigError::MissingAuthSetting(field)) => field,
+            other => panic!("expected a missing setting, got {other:?}"),
+        };
+
+        let mut c = base();
+        c.auth.olai.issuer = None;
+        assert_eq!(missing(c), "issuer");
+
+        let mut c = base();
+        c.auth.olai.jwks_url = Some(String::new());
+        assert_eq!(missing(c), "jwks_url");
+
+        let mut c = base();
+        c.auth.olai.audiences = vec!["  ".into()];
+        assert_eq!(missing(c), "audiences");
+
+        let mut c = base();
+        c.postgres.url = None;
+        assert_eq!(missing(c), "database_url");
+
+        // An explicit identity database wins over the lineage one.
+        let mut c = base();
+        c.auth.olai.database_url = Some("postgres://auth-db/neondb".into());
+        let resolved = c.auth.olai.resolve(&c.postgres).unwrap();
+        assert_eq!(resolved.database_url, "postgres://auth-db/neondb");
+    }
+
+    #[test]
+    fn test_overlay_env_fills_only_unset_settings() {
+        let vars = |name: &str| match name {
+            "DATABASE_URL" => Some("postgres://env-db/lineage".to_string()),
+            NEON_AUTH_BASE_URL_ENV => Some("https://neon.example.com/neondb/auth".to_string()),
+            NEON_AUTH_JWKS_URL_ENV => Some("https://neon.example.com/jwks.json".to_string()),
+            _ => None,
+        };
+        let mut c = Config::default();
+        c.overlay_env(vars);
+        assert_eq!(c.postgres.url.as_deref(), Some("postgres://env-db/lineage"));
+        assert_eq!(
+            c.auth.olai.issuer.as_deref(),
+            Some("https://neon.example.com/neondb/auth")
+        );
+        assert_eq!(
+            c.auth.olai.jwks_url.as_deref(),
+            Some("https://neon.example.com/jwks.json")
+        );
+
+        let mut c = from_toml(olai_auth_toml()).unwrap();
+        c.overlay_env(vars);
+        assert_eq!(c.postgres.url.as_deref(), Some("postgres://db/lineage"));
+        assert_eq!(
+            c.auth.olai.issuer.as_deref(),
+            Some("https://auth.example.com/neondb/auth")
+        );
+    }
+
+    #[test]
+    fn test_auth_settings_parse_from_env() {
+        let vars = [
+            ("HEADWATERS__AUTH__MODE", "olai-auth"),
+            (
+                "HEADWATERS__AUTH__OLAI__AUDIENCES",
+                "https://a.example.com,https://b.example.com",
+            ),
+            ("HEADWATERS__AUTH__OLAI__ACCEPT_SESSION_TOKENS", "true"),
+            ("HEADWATERS__AUTH__OLAI__API_KEYS", "false"),
+            // Not a list key: a comma stays in the value.
+            ("HEADWATERS__POSTGRES__PROJECTION_TRIGGER_SECRET", "a,b"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let cfg: Config = ConfigSource::builder()
+            .add_source(env_source().source(Some(vars)))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(cfg.auth.mode, AuthMode::OlaiAuth);
+        assert_eq!(
+            cfg.auth.olai.audiences,
+            ["https://a.example.com", "https://b.example.com"]
+        );
+        assert!(cfg.auth.olai.accept_session_tokens);
+        assert!(!cfg.auth.olai.api_keys);
+        assert_eq!(
+            cfg.postgres.projection_trigger_secret.as_deref(),
+            Some("a,b")
+        );
     }
 }

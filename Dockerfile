@@ -73,11 +73,13 @@ RUN npm run build --workspace @headwaters/lineage-app
 
 FROM chef AS builder
 COPY --from=planner /app/recipe.json recipe.json
-# Build dependencies only — this is the cached layer.
-RUN $NO_CHEF || cargo chef cook --release --recipe-path recipe.json --bin headwaters
+# Build dependencies only — this is the cached layer. `olai-auth` lets the image
+# authenticate callers (`auth.mode = "olai-auth"`, ADR 0018); auth stays off
+# unless configured.
+RUN $NO_CHEF || cargo chef cook --release --recipe-path recipe.json --bin headwaters --features olai-auth
 # Build the application.
 COPY . .
-RUN cargo build --release --bin headwaters
+RUN cargo build --release --bin headwaters --features olai-auth
 
 # Minimal runtime: distroless cc (glibc + openssl) for the dynamically-linked
 # binary, nonroot. No shell/package manager, so the healthcheck below can't shell

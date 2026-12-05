@@ -49,8 +49,19 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
+# Caller authentication (`auth.mode = "olai-auth"`, see `auth.rs`): Neon Auth
+# JWTs and `olk_` API keys. Optional so the Neon addon stays small when it is
+# off; 0.0.6 is the version mangrove and breakwater pin, so a host that links
+# them too resolves one olai-auth. `postgres` reads `authz.api_keys` and
+# `neon_auth."user"`. Not `http`: its reqwest 0.13 links a second TLS crypto
+# provider (aws-lc-rs) next to the ring sqlx uses, +1.7 MiB zipped on the Neon
+# addon; `auth.rs` fetches the JWKS with the reqwest 0.12 below instead.
+olai-auth = { version = "0.0.6", default-features = false, features = ["postgres"], optional = true }
 
 [features]
+# Authenticate callers of the ingest and read APIs with olai-auth (ADR 0018).
+# Off by default; a build without it refuses `auth.mode = "olai-auth"`.
+olai-auth = ["dep:olai-auth"]
 # The Postgres-backed read/projection acceptance tests need Docker (a postgres
 # container via testcontainers); gate them off the default test run.
 postgres-it = []
@@ -68,6 +79,9 @@ tempfile = "3"
 # Building a `ServiceRequest` for the ConnectRPC handler tests needs an owned
 # `Bytes` to back the decoded view (connectrpc::ServiceRequest::from_parts).
 bytes = "1"
+# Hand-signing EdDSA test tokens for the olai-auth router tests (`auth.rs`).
+base64 = "0.22"
+ed25519-dalek = "2.1"
 testcontainers = { version = "0.27", features = ["http_wait"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 # `reqwest` (used by the conformance harness to post to / read from the real
