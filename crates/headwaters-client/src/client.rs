@@ -52,8 +52,10 @@ impl HeadwatersClient<HttpClient> {
 
     /// Build a client from a [`HeadwatersConfig`].
     ///
-    /// Only `http://` base URLs are supported today; an `https://` URL returns
-    /// [`Error::InvalidBaseUrl`] (TLS support is a planned follow-up).
+    /// Only `http://` base URLs are supported here; an `https://` URL returns
+    /// [`Error::InvalidBaseUrl`]. For a TLS server, such as headwaters on Neon,
+    /// use the `cloud-auth` feature's `new_with_token`, which sends the same
+    /// bearer token over olai-http's TLS client.
     pub fn new(config: HeadwatersConfig) -> Result<Self, Error> {
         let uri: http::Uri = config
             .base_url
@@ -61,7 +63,7 @@ impl HeadwatersClient<HttpClient> {
             .map_err(|_| Error::InvalidBaseUrl(config.base_url.clone()))?;
         if uri.scheme_str() == Some("https") {
             return Err(Error::InvalidBaseUrl(format!(
-                "{}: https is not supported yet (TLS is a planned follow-up)",
+                "{}: https needs the `cloud-auth` feature (`new_with_token`)",
                 config.base_url
             )));
         }
@@ -390,6 +392,31 @@ mod cloud {
             })
         }
 
+        /// Authenticate with a static bearer token, sent as
+        /// `authorization: Bearer <token>`, over olai-http's TLS client, so
+        /// `https://` base URLs work.
+        ///
+        /// For a headwaters server with `auth.mode = "olai-auth"`, the token is
+        /// a Neon Auth access token minted for one of the server's audiences,
+        /// or an `olk_` service-account API key. Any token already on `config`
+        /// ([`HeadwatersConfig::with_token`]) is ignored in favor of `token`.
+        ///
+        /// ```no_run
+        /// # fn run() -> Result<(), headwaters_client::Error> {
+        /// use headwaters_client::{HeadwatersClient, HeadwatersConfig};
+        ///
+        /// let config = HeadwatersConfig::new("https://headwaters.example.com");
+        /// let client = HeadwatersClient::new_with_token(config, std::env::var("OLK_KEY").unwrap())?;
+        /// # Ok(())
+        /// # }
+        /// ```
+        pub fn new_with_token(
+            config: HeadwatersConfig,
+            token: impl ToString,
+        ) -> Result<Self, Error> {
+            Self::new_with_cloud(config, CloudClient::new_with_token(token))
+        }
+
         /// Authenticate with AWS credentials (SigV4). `options` are olai-http
         /// AWS config keys (see [`olai_http::aws`]); pass an empty iterator to
         /// rely on the ambient environment / instance metadata.
@@ -440,9 +467,13 @@ mod cloud {
         ///
         /// Reads the base URL and timeout from the usual variables
         /// ([`HeadwatersConfig::from_env`]) and selects the provider from
-        /// [`HEADWATERS_AUTH`](crate::ENV_AUTH) (`aws` | `azure` | `gcp` |
-        /// `databricks`). Each provider discovers its own credentials from the
-        /// ambient environment, so no per-provider options are passed here.
+        /// [`HEADWATERS_AUTH`](crate::ENV_AUTH) (`token` | `aws` | `azure` |
+        /// `gcp` | `databricks`). `token` sends
+        /// [`HEADWATERS_TOKEN`](crate::ENV_TOKEN) as a bearer token over TLS
+        /// (see [`new_with_token`](Self::new_with_token)); it is an error when
+        /// that variable is unset. Each cloud provider discovers its own
+        /// credentials from the ambient environment, so no per-provider options
+        /// are passed here.
         ///
         /// Returns [`Error::InvalidBaseUrl`] if `HEADWATERS_AUTH` is unset or
         /// names an unknown provider.
@@ -451,15 +482,75 @@ mod cloud {
             let provider = std::env::var(crate::ENV_AUTH).unwrap_or_default();
             let empty: [(&str, &str); 0] = [];
             match provider.to_ascii_lowercase().as_str() {
+                "token" | "bearer" => {
+                    let token = config
+                        .token
+                        .clone()
+                        .ok_or(Error::MissingEnvVar(crate::ENV_TOKEN))?;
+                    Self::new_with_token(config, token)
+                }
                 "aws" => Self::new_aws(config, empty),
                 "azure" => Self::new_azure(config, empty),
                 "gcp" | "google" => Self::new_google(config, empty),
                 "databricks" => Self::new_databricks(config, empty),
                 other => Err(Error::InvalidBaseUrl(format!(
-                    "unknown {}={other:?} (expected aws|azure|gcp|databricks)",
+                    "unknown {}={other:?} (expected token|aws|azure|gcp|databricks)",
                     crate::ENV_AUTH
                 ))),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use super::*;
+
+        const API_KEY: &str = concat!(
+            "olk_0123456789abcdef_",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+
+        /// Accepts one request, answers it with an empty `ListNamespaces`
+        /// response, and returns the request head.
+        async fn capture_one(listener: TcpListener) -> String {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/proto\r\n\
+                      content-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_lowercase()
+        }
+
+        #[tokio::test]
+        async fn new_with_token_sends_a_bearer_token() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(capture_one(listener));
+
+            let client =
+                HeadwatersClient::new_with_token(HeadwatersConfig::new(url), API_KEY).unwrap();
+            client.list_namespaces().await.expect("empty response");
+
+            let head = server.await.unwrap();
+            assert!(
+                head.contains(&format!("authorization: bearer {API_KEY}")),
+                "{head}"
+            );
         }
     }
 }

@@ -6,12 +6,15 @@ use crate::Error;
 
 /// Environment variable holding the server base URL.
 pub const ENV_URL: &str = "HEADWATERS_URL";
-/// Environment variable holding a bearer token for the `authorization` header.
+/// Environment variable holding a bearer token for the `authorization` header:
+/// for a server with `auth.mode = "olai-auth"`, a Neon Auth access token or an
+/// `olk_` API key.
 pub const ENV_TOKEN: &str = "HEADWATERS_TOKEN";
 /// Environment variable holding the per-request timeout, in milliseconds.
 pub const ENV_TIMEOUT_MS: &str = "HEADWATERS_TIMEOUT_MS";
-/// Environment variable selecting a cloud-auth provider for the `cloud-auth`
-/// feature: one of `aws`, `azure`, `gcp`/`google`, or `databricks`.
+/// Environment variable selecting how the `cloud-auth` feature's
+/// `HeadwatersClient::from_env` authenticates: `token` (send [`ENV_TOKEN`] over
+/// TLS), `aws`, `azure`, `gcp`/`google`, or `databricks`.
 pub const ENV_AUTH: &str = "HEADWATERS_AUTH";
 
 /// Default per-request timeout when none is configured.
@@ -57,6 +60,12 @@ impl HeadwatersConfig {
     }
 
     /// Set a bearer token, sent as `authorization: Bearer <token>`.
+    ///
+    /// A headwaters server with `auth.mode = "olai-auth"` accepts a Neon Auth
+    /// access token minted for one of its audiences, or an `olk_`
+    /// service-account API key. This plaintext path takes `http://` URLs only;
+    /// over `https://`, use the `cloud-auth` feature's
+    /// `HeadwatersClient::new_with_token`.
     #[must_use]
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());

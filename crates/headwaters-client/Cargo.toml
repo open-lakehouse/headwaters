@@ -31,4 +31,5 @@ default = []
 cloud-auth = ["dep:olai-http"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# `net` + `io-util`: the `cloud-auth` test captures a request on a raw socket.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
