@@ -24,6 +24,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
+use crate::auth::CallerAuth;
 use crate::connect_gen::headwaters::read::v1::ReadServiceExt;
 use crate::ingest::{convert_batch, convert_event};
 use crate::projection::ProjectionHandle;
@@ -39,6 +40,9 @@ pub struct AppState {
     pub store: LineageStore,
     /// Mounts [`PROJECTION_TRIGGER_PATH`] when set.
     pub projection_trigger: Option<ProjectionTrigger>,
+    /// Authenticates callers of the ingest and read APIs (ADR 0018);
+    /// [`CallerAuth::anonymous`] lets everyone through.
+    pub auth: CallerAuth,
 }
 
 /// Folds the event log on request, e.g. from an external cron when
@@ -128,6 +132,7 @@ fn router_in(state: AppState, ui_dir: impl AsRef<Path>, base_path: &str, serve_u
         None => Router::new(),
     };
 
+    let auth = state.auth.clone();
     let ingest_routes = Router::new()
         .route("/api/v1/lineage", post(ingest_event))
         .route("/api/v1/lineage/batch", post(ingest_batch))
@@ -135,7 +140,7 @@ fn router_in(state: AppState, ui_dir: impl AsRef<Path>, base_path: &str, serve_u
 
     let base_path = base_path.to_string();
 
-    let app = ingest_routes
+    let api = ingest_routes
         .merge(read_routes)
         // Mount the Connect dispatcher under its own path prefix. `route_service`
         // (not `nest_service`) keeps the full URI intact, which the dispatcher
@@ -144,6 +149,12 @@ fn router_in(state: AppState, ui_dir: impl AsRef<Path>, base_path: &str, serve_u
             &format!("{CONNECT_PREFIX}/{{*rest}}"),
             connect_router.into_axum_service(),
         );
+
+    // Caller authentication covers exactly the API routes above: ingest, the
+    // read REST API and ConnectRPC. The SPA (static files, no data), and the
+    // root-level `/health`, `/version` and trigger routes merged below, stay
+    // public, as does CORS preflight (answered by the outer `CorsLayer`).
+    let app = auth.protect(api);
 
     // The SPA routes are mounted only when UI serving is enabled. With them off
     // the service is API-only: non-API paths fall through to a plain 404 (axum's
@@ -536,6 +547,7 @@ mod serve_ui_tests {
             writer: writer.handle(),
             store: LineageStore::new(pool),
             projection_trigger: None,
+            auth: CallerAuth::anonymous(),
         }
     }
 
@@ -903,5 +915,262 @@ mod serve_ui_tests {
             .await
             .unwrap();
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+// Caller authentication on the real router (ADR 0018): olai-auth over pushed
+// keys and stub identity stores, so no issuer or Postgres is needed. The pool
+// points at a closed port, so a read that gets past auth fails fast with a 500
+// instead of a 401.
+#[cfg(all(test, feature = "olai-auth"))]
+mod auth_tests {
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::json;
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::auth::test_support::{
+        API_KEY, AUDIENCE, BANNED, ISSUER, ORIGIN, USER, caller_auth, claims, now, token,
+    };
+    use crate::projection::Projector;
+    use crate::writer::buffered::{BufferedWriter, BufferedWriterConfig};
+
+    const SECRET: &str = "trigger-s3cret";
+
+    const EVENT: &str = r#"{"eventType":"COMPLETE","eventTime":"2023-11-14T22:13:20Z",
+        "producer":"test-producer","run":{"runId":"run-a"},
+        "job":{"namespace":"etl","name":"a"}}"#;
+
+    fn state(auth: CallerAuth) -> AppState {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(500))
+            .connect_lazy("postgres://127.0.0.1:1/headwaters_test")
+            .expect("lazy pool");
+        let writer = BufferedWriter::spawn(Vec::new(), BufferedWriterConfig::default());
+        let projection = Projector::on_demand(pool.clone(), Vec::new()).handle();
+        AppState {
+            writer: writer.handle(),
+            store: LineageStore::new(pool),
+            projection_trigger: Some(ProjectionTrigger {
+                projection,
+                secret: SECRET.into(),
+            }),
+            auth,
+        }
+    }
+
+    fn app(session_tokens: bool) -> Router {
+        router_in(
+            state(caller_auth(session_tokens)),
+            "/nonexistent",
+            "",
+            false,
+        )
+    }
+
+    fn bearer(token: &str) -> String {
+        format!("Bearer {token}")
+    }
+
+    fn user_token() -> String {
+        token(&claims(ISSUER, AUDIENCE, USER))
+    }
+
+    /// The three API surfaces: ingest, read REST, read ConnectRPC.
+    fn api_requests(auth: Option<&str>) -> Vec<Request<Body>> {
+        let with_auth = |mut req: axum::http::request::Builder| {
+            if let Some(auth) = auth {
+                req = req.header(header::AUTHORIZATION, auth);
+            }
+            req
+        };
+        vec![
+            with_auth(Request::post("/api/v1/lineage"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(EVENT))
+                .unwrap(),
+            with_auth(Request::post("/api/v1/lineage/batch"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!("[{EVENT}]")))
+                .unwrap(),
+            with_auth(Request::get("/api/v1/namespaces"))
+                .body(Body::empty())
+                .unwrap(),
+            with_auth(Request::post(format!("{CONNECT_PREFIX}/ListNamespaces")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        ]
+    }
+
+    async fn status(app: &Router, req: Request<Body>) -> StatusCode {
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    async fn assert_all_rejected(app: &Router, auth: Option<&str>, expected: StatusCode) {
+        for req in api_requests(auth) {
+            let path = req.uri().path().to_string();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), expected, "{path} with {auth:?}");
+            if expected == StatusCode::UNAUTHORIZED {
+                let challenge = resp.headers()[header::WWW_AUTHENTICATE].to_str().unwrap();
+                assert!(challenge.starts_with("Bearer"), "{path}: {challenge}");
+            }
+        }
+    }
+
+    /// Ingest answers 202; the reads got past auth and failed on the (absent)
+    /// database.
+    async fn assert_all_authenticated(app: &Router, auth: &str) {
+        let expected = [
+            StatusCode::ACCEPTED,
+            StatusCode::ACCEPTED,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ];
+        for (req, expected) in api_requests(Some(auth)).into_iter().zip(expected) {
+            let path = req.uri().path().to_string();
+            assert_eq!(status(app, req).await, expected, "{path}");
+        }
+        // The Connect error status for an internal error isn't a 401 either.
+        let connect = api_requests(Some(auth)).pop().unwrap();
+        let got = status(app, connect).await;
+        assert!(
+            got != StatusCode::UNAUTHORIZED && got != StatusCode::FORBIDDEN,
+            "ConnectRPC with {auth:?}: {got}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_valid_jwt_is_accepted() {
+        assert_all_authenticated(&app(false), &bearer(&user_token())).await;
+    }
+
+    #[tokio::test]
+    async fn an_api_key_is_accepted() {
+        assert_all_authenticated(&app(false), &bearer(API_KEY)).await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_token_is_challenged() {
+        assert_all_rejected(&app(false), None, StatusCode::UNAUTHORIZED).await;
+    }
+
+    #[tokio::test]
+    async fn bad_credentials_are_rejected() {
+        let app = app(false);
+        let expired = json!({
+            "iss": ISSUER, "aud": [AUDIENCE], "sub": USER,
+            "iat": now() - 3600, "exp": now() - 600,
+        });
+        let wrong_secret = format!("{}0", &API_KEY[..API_KEY.len() - 1]);
+        for credential in [
+            token(&claims(ISSUER, "https://other.example.com", USER)), // wrong audience
+            token(&expired),
+            token(&claims("https://evil.example.com", AUDIENCE, USER)), // wrong issuer
+            token(&claims(ISSUER, AUDIENCE, "unknown-user")),
+            format!("{}x", user_token()), // bad signature
+            wrong_secret,
+            "not-a-token".into(),
+        ] {
+            assert_all_rejected(&app, Some(&bearer(&credential)), StatusCode::UNAUTHORIZED).await;
+        }
+        // Only the Bearer scheme.
+        assert_all_rejected(
+            &app,
+            Some(&format!("Basic {}", user_token())),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_banned_user_is_forbidden() {
+        let banned = token(&claims(ISSUER, AUDIENCE, BANNED));
+        assert_all_rejected(&app(false), Some(&bearer(&banned)), StatusCode::FORBIDDEN).await;
+    }
+
+    #[tokio::test]
+    async fn session_tokens_only_when_enabled() {
+        let session = bearer(&token(&claims(ORIGIN, ORIGIN, USER)));
+        assert_all_rejected(&app(false), Some(&session), StatusCode::UNAUTHORIZED).await;
+        assert_all_authenticated(&app(true), &session).await;
+    }
+
+    #[tokio::test]
+    async fn operational_routes_stay_public() {
+        let app = app(false);
+        for path in ["/health", "/version"] {
+            let req = Request::get(path).body(Body::empty()).unwrap();
+            assert_eq!(status(&app, req).await, StatusCode::OK, "{path}");
+        }
+        let req = Request::get("/.well-known/oauth-protected-resource")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["resource"], AUDIENCE);
+        assert_eq!(doc["authorization_servers"], json!([ISSUER]));
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_is_not_challenged() {
+        let req = Request::options("/api/v1/lineage")
+            .header(header::ORIGIN, "https://ui.example.com")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status(&app(false), req).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_trigger_keeps_its_own_secret() {
+        let app = app(false);
+        let trigger = |auth: String| {
+            Request::post(PROJECTION_TRIGGER_PATH)
+                .header(header::AUTHORIZATION, auth)
+                .body(Body::empty())
+                .unwrap()
+        };
+        // A caller's JWT or API key doesn't open the trigger...
+        for credential in [user_token(), API_KEY.to_string()] {
+            let got = status(&app, trigger(bearer(&credential))).await;
+            assert_eq!(got, StatusCode::UNAUTHORIZED);
+        }
+        // ...and the trigger secret isn't challenged by olai-auth: it reaches the
+        // projection, which fails on the absent database.
+        let got = status(&app, trigger(bearer(SECRET))).await;
+        assert_eq!(got, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn auth_covers_the_api_under_a_base_path() {
+        let app = router_in(state(caller_auth(false)), "/nonexistent", "/lineage", false);
+        let req = |auth: Option<String>| {
+            let mut req = Request::post("/lineage/api/v1/lineage")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(auth) = auth {
+                req = req.header(header::AUTHORIZATION, auth);
+            }
+            req.body(Body::from(EVENT)).unwrap()
+        };
+        assert_eq!(status(&app, req(None)).await, StatusCode::UNAUTHORIZED);
+        let got = status(&app, req(Some(bearer(&user_token())))).await;
+        assert_eq!(got, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn anonymous_accepts_unauthenticated_callers() {
+        let app = router_in(state(CallerAuth::anonymous()), "/nonexistent", "", false);
+        let ingest = api_requests(None).remove(0);
+        assert_eq!(status(&app, ingest).await, StatusCode::ACCEPTED);
     }
 }

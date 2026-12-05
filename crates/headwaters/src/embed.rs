@@ -15,6 +15,7 @@ use anyhow::Context;
 use axum::Router;
 use sqlx::PgPool;
 
+use crate::auth::CallerAuth;
 use crate::config::{Config, ProjectionMode};
 use crate::http::{self, AppState, ProjectionTrigger};
 use crate::projection::{ProjectionHandle, ProjectionRun, Projector};
@@ -68,6 +69,13 @@ impl Service {
     /// spawned onto it. Fails if any migration is pending — migrations are an
     /// explicit [`migrate`](crate::migrate) step, never applied here.
     pub async fn start(cfg: &Config) -> anyhow::Result<Self> {
+        // Before any connection: a bad auth setting fails fast. Its identity
+        // pool connects lazily.
+        let auth = CallerAuth::from_config(&cfg.auth, &cfg.postgres)?;
+        if auth.is_enabled() {
+            tracing::info!("caller authentication: olai-auth");
+        }
+
         // One pool shared by the sink, the projector, and the read store.
         let pool = connect_pool(cfg).await?;
 
@@ -114,6 +122,7 @@ impl Service {
                 writer: writer.handle(),
                 store: LineageStore::new(pool.clone()),
                 projection_trigger,
+                auth,
             },
             &cfg.ui.base_path,
             cfg.ui.serve,
