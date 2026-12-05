@@ -1,6 +1,6 @@
 [package]
 name = "headwaters-cli"
-version = "0.0.2"
+version = "0.0.3"
 description = "Command-line tool (hw) to inspect a Headwaters data-lineage estate, for humans and agents"
 edition.workspace = true
 license.workspace = true

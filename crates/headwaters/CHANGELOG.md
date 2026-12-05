@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/open-lakehouse/headwaters/compare/headwaters-v0.0.12...headwaters-v0.0.13) - 2026-12-05
+
+### Added
+
+- authenticate callers with olai-auth (#96)
+
 ## [0.0.12](https://github.com/open-lakehouse/headwaters/compare/headwaters-v0.0.11...headwaters-v0.0.12) - 2026-11-10
 
 ### Build

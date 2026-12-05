@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "headwaters"
-version = "0.0.12"
+version = "0.0.13"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "headwaters-cli"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "clap",
  "comfy-table",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "headwaters-client"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "buffa-types",
  "connectrpc",
