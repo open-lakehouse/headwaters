@@ -84,7 +84,7 @@ jobs:
 
       # fmt only parses source, so it needs no protoc and no build cache —
       # keep this job seconds-fast for the quickest possible style feedback.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99"
           components: rustfmt
@@ -124,7 +124,7 @@ jobs:
       # clippy runs on a recent pinned stable for the best lints; the declared
       # MSRV floor (workspace rust-version) is verified separately by the `msrv`
       # job below.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99"
           components: clippy
@@ -172,7 +172,7 @@ jobs:
 
       # Pinned to the workspace's declared rust-version. Bump in lock-step with
       # Cargo.toml's `rust-version` so this job tests exactly what we promise.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.94"
 
@@ -214,7 +214,7 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99"
           components: rustfmt
@@ -255,7 +255,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99"
 
@@ -334,14 +334,14 @@ jobs:
       # compiler accepts. Install nightly so the doctest coverage step can run
       # via `cargo +$NIGHTLY`. Stable is installed last below so it stays the
       # default toolchain for the nextest run.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.NIGHTLY }}
           components: llvm-tools-preview
 
       # llvm-tools-preview ships the profdata tooling cargo-llvm-cov needs.
       # Installed after nightly so "1.99" remains the default toolchain.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99"
           components: llvm-tools-preview
