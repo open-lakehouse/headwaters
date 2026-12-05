@@ -69,6 +69,43 @@ A complete, runnable stack — Postgres, a one-shot `migrate` job, then the serv
 — is in [`examples/compose/docker-compose.yml`](examples/compose/docker-compose.yml)
 (`docker compose up`).
 
+### Authenticating callers
+
+Authentication is off by default: every caller may ingest and read. Built with
+the `olai-auth` cargo feature (the Docker image is), headwaters can require
+`Authorization: Bearer` on the ingest endpoints (`/api/v1/lineage`,
+`/api/v1/lineage/batch`), the REST read API and ConnectRPC. A caller presents
+either a Neon Auth JWT or an `olk_` service-account API key, checked by
+[olai-auth](https://crates.io/crates/olai-auth) the same way mangrove's Unity
+Catalog server checks them:
+
+```toml
+[auth]
+mode = "olai-auth"            # default: "anonymous"
+
+[auth.olai]
+issuer = "https://ep-example.neonauth.us-east-2.aws.neon.tech/neondb/auth"   # or NEON_AUTH_BASE_URL
+jwks_url = "https://ep-example.neonauth.us-east-2.aws.neon.tech/neondb/auth/.well-known/jwks.json"  # or NEON_AUTH_JWKS_URL
+audiences = ["https://lineage.example.com"]   # HEADWATERS__AUTH__OLAI__AUDIENCES=a,b
+# accept_session_tokens = false  # also accept Neon Auth session tokens
+# api_keys = true                # olk_ keys from authz.api_keys
+# database_url = "postgres://…"  # the identity database; defaults to postgres.url
+# resource = "https://lineage.example.com"    # serves /.well-known/oauth-protected-resource
+```
+
+A JWT must be EdDSA-signed by a key from `jwks_url`, carry `issuer` as `iss` and
+one of `audiences` in `aud`, and be unexpired. Its user must exist in
+`neon_auth."user"` and not be banned (403 otherwise). API keys must be live in
+`authz.api_keys`, the tables olai-auth's `authz` migrations create. A request
+that fails gets a 401 with a `WWW-Authenticate: Bearer` challenge. A
+misconfigured `[auth]` stops the server at startup.
+
+These routes stay public: `/health`, `/version`, the projection trigger (which
+keeps its own `projection_trigger_secret`) and the bundled UI's static files.
+The bundled UI doesn't send a token yet, so with auth on, its API calls need a
+gateway that adds one. This is authentication only: any authenticated caller can
+read and write every namespace. See [ADR 0018](docs/adr/0018-caller-authentication-olai-auth.md).
+
 ## Protobuf
 
 Two protobuf packages define the service surface:
