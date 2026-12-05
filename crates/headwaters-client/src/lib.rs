@@ -19,6 +19,17 @@
 //! # }
 //! ```
 //!
+//! # Authentication
+//!
+//! A headwaters server with `auth.mode = "olai-auth"` requires
+//! `Authorization: Bearer` with a Neon Auth access token (minted for one of
+//! the server's audiences) or an `olk_` service-account API key. Over plain
+//! HTTP, set it with [`HeadwatersConfig::with_token`] or `HEADWATERS_TOKEN`.
+//! Over TLS (e.g. headwaters on Neon), enable the `cloud-auth` feature and use
+//! `HeadwatersClient::new_with_token`, or `from_env` with
+//! `HEADWATERS_AUTH=token`. The other `cloud-auth` constructors sign requests
+//! for AWS, Azure, GCP or Databricks fronts instead.
+//!
 //! The open-ended `facets` / `data` / `fields` / `events` fields on the response
 //! messages are `google.protobuf.Struct`; [`struct_to_json`] turns one into a
 //! [`serde_json::Value`].

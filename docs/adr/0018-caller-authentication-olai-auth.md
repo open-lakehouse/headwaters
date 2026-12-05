@@ -118,7 +118,11 @@ about 3.6 MiB, and Neon caps the deploy zip at 10 MiB.
   that adds one.
 - `headwaters-client` sends a token as `Authorization: Bearer`. The token is a
   Neon Auth access token minted for one of the server's audiences, or an `olk_`
-  API key.
+  API key. `with_token` / `HEADWATERS_TOKEN` work over plain HTTP. Over TLS,
+  which a Neon deployment needs, use the `cloud-auth` feature:
+  `HeadwatersClient::new_with_token`, or `from_env` with
+  `HEADWATERS_AUTH=token`. Both run on olai-http's
+  `CloudClient::new_with_token`.
 
 ## Follow-ups
 
