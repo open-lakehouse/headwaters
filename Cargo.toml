@@ -15,8 +15,8 @@ buffa-types = { version = "0.7" }
 chrono = { version = "0.4.44", features = ["serde"] }
 config = "0.15.19"
 connectrpc = { version = "0.7" }
-headwaters-client = { version = "0.0.4", path = "crates/headwaters-client" }
-headwaters-cli = { version = "0.0.2", path = "crates/headwaters-cli" }
+headwaters-client = { version = "0.0.5", path = "crates/headwaters-client" }
+headwaters-cli = { version = "0.0.3", path = "crates/headwaters-cli" }
 headwaters-proto = { version = "0.0.2", path = "crates/headwaters-proto" }
 olai-http = { version = "0.0.5", features = ["connectrpc"] }
 serde = { version = "1", features = ["derive"] }
